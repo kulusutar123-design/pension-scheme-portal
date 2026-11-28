@@ -230,6 +230,17 @@ class NotificationRequest(BaseModel):
 SENDER_EMAIL = "privatesocialsecuritypensionsc@gmail.com" 
 SENDER_PASSWORD = "gzafqvjphaftybhy"
 
+def _get_mail_config():
+    db_data = read_db()
+    mail_id = (db_data.get("sender_email") or "").strip() or SENDER_EMAIL
+    mail_pass = (db_data.get("sender_password") or "").strip() or SENDER_PASSWORD
+    smtp_host = (db_data.get("smtp_host") or "").strip() or "smtp.gmail.com"
+    try:
+        smtp_port = int(db_data.get("smtp_port") or 587)
+    except Exception:
+        smtp_port = 587
+    return mail_id, mail_pass, smtp_host, smtp_port
+
 def _normalize_phone(phone: str) -> str:
     digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
     if len(digits) == 10:
@@ -301,6 +312,7 @@ def _dispatch_whatsapp_gopabandhu(phone: str, body_text: str, app_no: str = "", 
 
 @app.post("/api/send_email")
 async def send_email_api(req: EmailRequest):
+    mail_id, mail_pass, smtp_host, smtp_port = _get_mail_config()
     wa_res = None
     if req.phone:
         wa_res = _dispatch_whatsapp_gopabandhu(
@@ -309,7 +321,7 @@ async def send_email_api(req: EmailRequest):
         )
     try:
         msg = MIMEMultipart('alternative')
-        msg['From'] = f"Gopabandhu Pension Yojana <{SENDER_EMAIL}>"
+        msg['From'] = f"Gopabandhu Pension Yojana <{mail_id}>"
         msg['To'] = req.email
         msg['Subject'] = req.subject
 
@@ -333,9 +345,9 @@ async def send_email_api(req: EmailRequest):
         </html>
         """
         msg.attach(MIMEText(html_body, 'html'))
-        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server = smtplib.SMTP(smtp_host, smtp_port, timeout=15)
         server.starttls()
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
+        server.login(mail_id, mail_pass)
         server.send_message(msg)
         server.quit()
         return {"status": "success", "whatsapp": wa_res}
@@ -344,6 +356,7 @@ async def send_email_api(req: EmailRequest):
 
 @app.post("/api/send_notification")
 async def send_notification_api(req: NotificationRequest):
+    mail_id, mail_pass, smtp_host, smtp_port = _get_mail_config()
     db_data = read_db()
     target_phone = req.phone
     if not target_phone and req.app_no:
@@ -354,7 +367,7 @@ async def send_notification_api(req: NotificationRequest):
 
     try:
         msg = MIMEMultipart('alternative')
-        msg['From'] = f"Gopabandhu Pension Yojana <{SENDER_EMAIL}>"
+        msg['From'] = f"Gopabandhu Pension Yojana <{mail_id}>"
         msg['To'] = req.email
         msg['Subject'] = req.subject
 
@@ -378,9 +391,9 @@ async def send_notification_api(req: NotificationRequest):
         </html>
         """
         msg.attach(MIMEText(html_body, 'html'))
-        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server = smtplib.SMTP(smtp_host, smtp_port, timeout=15)
         server.starttls()
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
+        server.login(mail_id, mail_pass)
         server.send_message(msg)
         server.quit()
         return {"status": "success", "whatsapp": wa_res}
@@ -524,6 +537,23 @@ cloud_sync_script = """
                 delXhr.send(JSON.stringify({key: String(key)}));
             } catch(e) {}
         };
+
+        function parseLocalYMD(ymdStr, endOfDay) {
+            if(!ymdStr || typeof ymdStr !== 'string') return null;
+            var parts = ymdStr.trim().split('-');
+            if(parts.length !== 3) {
+                var dt = new Date(ymdStr);
+                if(isNaN(dt.getTime())) return null;
+                if(endOfDay) dt.setHours(23, 59, 59, 999);
+                else dt.setHours(0, 0, 0, 0);
+                return dt.getTime();
+            }
+            var y = parseInt(parts[0], 10);
+            var m = parseInt(parts[1], 10) - 1;
+            var d = parseInt(parts[2], 10);
+            if(endOfDay) return new Date(y, m, d, 23, 59, 59, 999).getTime();
+            return new Date(y, m, d, 0, 0, 0, 0).getTime();
+        }
     </script>
 """
 
@@ -835,7 +865,7 @@ status_check_design = f"""
 """
 
 # ==========================================
-# 3. USER REGISTRATION PAGE
+# 3. USER REGISTRATION PAGE (WITH FIXED OPENING & CLOSING DATE CHECK)
 # ==========================================
 user_register_design = f"""
 <!DOCTYPE html>
@@ -860,22 +890,30 @@ user_register_design = f"""
         }};
 
         window.addEventListener('DOMContentLoaded', () => {{
-            let startDate = localStorage.getItem('reg_start_date');
-            let closeDate = localStorage.getItem('reg_close_date');
+            let startDateStr = (localStorage.getItem('reg_start_date') || '').trim();
+            let closeDateStr = (localStorage.getItem('reg_close_date') || '').trim();
+            let startTs = parseLocalYMD(startDateStr, false);
+            let closeTs = parseLocalYMD(closeDateStr, true);
+            let nowTs = Date.now();
             let isOpen = true;
-            if(startDate && closeDate) {{
-                let start = new Date(startDate).setHours(0,0,0,0);
-                let end = new Date(closeDate).setHours(23,59,59,999);
-                let now = new Date().getTime();
-                if(now < start || now > end) {{ isOpen = false; }}
+            let closedMsg = "New pension registrations are currently closed by Administration. Please check back later.";
+
+            if (startTs !== null && nowTs < startTs) {{
+                isOpen = false;
+                closedMsg = "Registration will open on " + startDateStr + ". Please check back on or after the opening date.";
             }}
+            if (closeTs !== null && nowTs > closeTs) {{
+                isOpen = false;
+                closedMsg = "Registration closed on " + closeDateStr + ". Please check back later.";
+            }}
+
             if(!isOpen) {{
                 document.body.innerHTML = `
                 <div class="min-h-screen bg-gray-100 flex items-center justify-center p-4">
                     <div class="bg-white p-8 rounded-2xl shadow-xl text-center max-w-md w-full border-t-4 border-red-600">
                         <i class="fa-solid fa-lock text-red-500 text-6xl mb-4"></i>
                         <h2 class="text-2xl font-bold text-gray-800 mb-2">Registration Closed</h2>
-                        <p class="text-gray-600 mb-6 font-semibold">New pension registrations are currently closed by Administration. Please check back later.</p>
+                        <p class="text-gray-600 mb-6 font-semibold">${{closedMsg}}</p>
                         <a href="/" class="inline-block bg-blue-600 text-white px-6 py-2 rounded-lg shadow hover:bg-blue-700 font-bold"><i class="fa-solid fa-home"></i> Back to Home</a>
                     </div>
                 </div>`;
@@ -2258,7 +2296,7 @@ admin_login_design = f"""
 """
 
 # ==========================================
-# 7. FULL ADMIN & OFFICER DASHBOARD (STRICT BLOCK -> DIST -> STATE -> SYSTEM -> ADMIN + WHATSAPP & EMAIL)
+# 7. FULL ADMIN & OFFICER DASHBOARD (STRICT BLOCK -> DIST -> STATE -> SYSTEM -> ADMIN + MAIL ID, OPENING/CLOSING DATE & WHATSAPP)
 # ==========================================
 admin_design = f"""
 <!DOCTYPE html>
@@ -2318,6 +2356,12 @@ admin_design = f"""
             if(localStorage.getItem('contact_mobile')) document.getElementById('contact_mobile').value = localStorage.getItem('contact_mobile');
             if(localStorage.getItem('contact_email')) document.getElementById('contact_email').value = localStorage.getItem('contact_email');
 
+            // Mail ID Setting Load
+            if(localStorage.getItem('sender_email')) document.getElementById('sender_email').value = localStorage.getItem('sender_email');
+            if(localStorage.getItem('sender_password')) document.getElementById('sender_password').value = localStorage.getItem('sender_password');
+            if(localStorage.getItem('smtp_host')) document.getElementById('smtp_host').value = localStorage.getItem('smtp_host');
+            if(localStorage.getItem('smtp_port')) document.getElementById('smtp_port').value = localStorage.getItem('smtp_port');
+
             // WhatsApp Settings Load
             if(localStorage.getItem('wa_phone_number_id')) document.getElementById('wa_phone_number_id').value = localStorage.getItem('wa_phone_number_id');
             if(localStorage.getItem('wa_sender_number')) document.getElementById('wa_sender_number').value = localStorage.getItem('wa_sender_number');
@@ -2326,9 +2370,44 @@ admin_design = f"""
             if(localStorage.getItem('wa_template_name')) document.getElementById('wa_template_name').value = localStorage.getItem('wa_template_name');
             if(localStorage.getItem('wa_enabled')) document.getElementById('wa_enabled').value = localStorage.getItem('wa_enabled');
 
+            updateRegDateStatusBadge();
             loadAdminData();
             loadAdminProfile();
         }};
+
+        function updateRegDateStatusBadge() {{
+            let startStr = (document.getElementById('reg_start_date').value || '').trim();
+            let closeStr = (document.getElementById('reg_close_date').value || '').trim();
+            let badge = document.getElementById('reg_date_status_badge');
+            if(!badge) return;
+            let sTs = parseLocalYMD(startStr, false);
+            let cTs = parseLocalYMD(closeStr, true);
+            let nowTs = Date.now();
+            if(sTs !== null && cTs !== null && sTs > cTs) {{
+                badge.className = "text-xs font-bold px-3 py-1 rounded bg-red-100 text-red-700";
+                badge.innerText = "Warning: Opening Date is after Closing Date!";
+                return;
+            }}
+            if(sTs !== null && nowTs < sTs) {{
+                badge.className = "text-xs font-bold px-3 py-1 rounded bg-yellow-100 text-yellow-800";
+                badge.innerText = "Scheduled: Opens on " + startStr;
+            }} else if(cTs !== null && nowTs > cTs) {{
+                badge.className = "text-xs font-bold px-3 py-1 rounded bg-red-100 text-red-700";
+                badge.innerText = "Closed: Ended on " + closeStr;
+            }} else {{
+                badge.className = "text-xs font-bold px-3 py-1 rounded bg-green-100 text-green-800";
+                badge.innerText = "Active: Registration Open" + (startStr || closeStr ? " (" + (startStr || "Any") + " to " + (closeStr || "Any") + ")" : "");
+            }}
+        }}
+
+        function clearRegDates() {{
+            document.getElementById('reg_start_date').value = "";
+            document.getElementById('reg_close_date').value = "";
+            localStorage.removeItem('reg_start_date');
+            localStorage.removeItem('reg_close_date');
+            updateRegDateStatusBadge();
+            alert("Opening & Closing Dates cleared. Registration is open.");
+        }}
 
         async function sendUserEmailUpdate(appNo, statusLabel, message) {{
             let userEmail = localStorage.getItem('user_email_' + appNo) || '';
@@ -2424,6 +2503,15 @@ admin_design = f"""
         }}
 
         function saveSettings() {{
+            let startStr = (document.getElementById('reg_start_date').value || '').trim();
+            let closeStr = (document.getElementById('reg_close_date').value || '').trim();
+            let sTs = parseLocalYMD(startStr, false);
+            let cTs = parseLocalYMD(closeStr, true);
+            if(sTs !== null && cTs !== null && sTs > cTs) {{
+                alert("Opening Date cannot be after Closing Date!");
+                return;
+            }}
+
             localStorage.setItem('app_fee', document.getElementById('app_fee').value);
             localStorage.setItem('payu_merchant_key', document.getElementById('payu_merchant_key').value);
             localStorage.setItem('payu_merchant_salt', document.getElementById('payu_merchant_salt').value);
@@ -2433,12 +2521,18 @@ admin_design = f"""
             localStorage.setItem('cashfree_secret_key', document.getElementById('cashfree_secret_key').value);
             localStorage.setItem('payout_api_key', document.getElementById('payout_api_key').value);
             localStorage.setItem('payout_api_secret', document.getElementById('payout_api_secret').value);
-            localStorage.setItem('reg_start_date', document.getElementById('reg_start_date').value);
-            localStorage.setItem('reg_close_date', document.getElementById('reg_close_date').value);
+            localStorage.setItem('reg_start_date', startStr);
+            localStorage.setItem('reg_close_date', closeStr);
             localStorage.setItem('notice_text', document.getElementById('notice_text').value);
             localStorage.setItem('contact_name', document.getElementById('contact_name').value);
             localStorage.setItem('contact_mobile', document.getElementById('contact_mobile').value);
             localStorage.setItem('contact_email', document.getElementById('contact_email').value);
+
+            // Mail ID Setting Save
+            localStorage.setItem('sender_email', document.getElementById('sender_email').value.trim());
+            localStorage.setItem('sender_password', document.getElementById('sender_password').value.trim());
+            localStorage.setItem('smtp_host', document.getElementById('smtp_host').value.trim() || 'smtp.gmail.com');
+            localStorage.setItem('smtp_port', document.getElementById('smtp_port').value.trim() || '587');
 
             // WhatsApp Settings Save
             localStorage.setItem('wa_phone_number_id', document.getElementById('wa_phone_number_id').value);
@@ -2448,6 +2542,7 @@ admin_design = f"""
             localStorage.setItem('wa_template_name', document.getElementById('wa_template_name').value);
             localStorage.setItem('wa_enabled', document.getElementById('wa_enabled').value);
 
+            updateRegDateStatusBadge();
             alert('Settings Saved Successfully!');
         }}
 
@@ -3066,10 +3161,25 @@ admin_design = f"""
             </div>
 
             <div id="section-settings" class="content-section hidden bg-white rounded-xl shadow-sm border p-6">
-                <h2 class="font-bold text-xl mb-4 text-blue-900 border-b pb-2">Portal Settings, WhatsApp & API Keys</h2>
+                <h2 class="font-bold text-xl mb-4 text-blue-900 border-b pb-2">Portal Settings, Mail ID, Dates, WhatsApp & API Keys</h2>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div><label class="text-xs font-bold">Reg Start Date</label><input type="date" id="reg_start_date" class="w-full border p-2 rounded"></div>
-                    <div><label class="text-xs font-bold">Reg Close Date</label><input type="date" id="reg_close_date" class="w-full border p-2 rounded"></div>
+                    <div class="md:col-span-2 flex flex-wrap justify-between items-center bg-blue-50 p-3 rounded border border-blue-200 gap-2">
+                        <span class="text-xs font-bold text-blue-900"><i class="fa-solid fa-calendar-days mr-1"></i> Registration Opening & Closing Date Schedule</span>
+                        <div class="flex items-center gap-2">
+                            <span id="reg_date_status_badge" class="text-xs font-bold px-3 py-1 rounded bg-green-100 text-green-800">Active</span>
+                            <button type="button" onclick="clearRegDates()" class="text-xs bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold px-2.5 py-1 rounded">Clear Dates</button>
+                        </div>
+                    </div>
+                    <div><label class="text-xs font-bold">Registration Opening Date</label><input type="date" id="reg_start_date" onchange="updateRegDateStatusBadge()" class="w-full border p-2 rounded"></div>
+                    <div><label class="text-xs font-bold">Registration Closing Date</label><input type="date" id="reg_close_date" onchange="updateRegDateStatusBadge()" class="w-full border p-2 rounded"></div>
+
+                    <!-- MAIL ID SETTING (GOPABANDHU PENSION YOJANA) -->
+                    <div class="md:col-span-2 border-t pt-3 mt-2"><h3 class="font-bold text-sm text-blue-800"><i class="fa-solid fa-envelope mr-1"></i> Mail ID & SMTP Settings (Gopabandhu Pension Yojana)</h3></div>
+                    <div><label class="text-xs font-bold">Sender Mail ID</label><input type="email" id="sender_email" value="privatesocialsecuritypensionsc@gmail.com" class="w-full border p-2 rounded"></div>
+                    <div><label class="text-xs font-bold">Mail App Password</label><input type="password" id="sender_password" value="gzafqvjphaftybhy" class="w-full border p-2 rounded"></div>
+                    <div><label class="text-xs font-bold">SMTP Host</label><input type="text" id="smtp_host" value="smtp.gmail.com" class="w-full border p-2 rounded"></div>
+                    <div><label class="text-xs font-bold">SMTP Port</label><input type="number" id="smtp_port" value="587" class="w-full border p-2 rounded"></div>
+
                     <div class="md:col-span-2"><label class="text-xs font-bold">Home Notice</label><textarea id="notice_text" class="w-full border p-2 rounded"></textarea></div>
                     <div><label class="text-xs font-bold">Contact Name</label><input type="text" id="contact_name" class="w-full border p-2 rounded"></div>
                     <div><label class="text-xs font-bold">Contact Mobile</label><input type="text" id="contact_mobile" class="w-full border p-2 rounded"></div>
