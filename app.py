@@ -1,5 +1,5 @@
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import hashlib
@@ -11,14 +11,19 @@ import os
 import threading
 import sqlite3
 import urllib.request
+from datetime import datetime, date, timezone, timedelta
+from fastapi import HTTPException
+
+if os.getenv("PENSION_ALLOW_LEGACY_TEST") != "1":
+    raise RuntimeError("Legacy storage API exposes private data. Staging only; set PENSION_ALLOW_LEGACY_TEST=1 with synthetic data.")
 
 app = FastAPI()
 
 # ==========================================
 # CASHFREE CREDENTIALS (ADDED AS REQUESTED)
 # ==========================================
-CASHFREE_APP_ID = "1515812276f3edeb0677e6e62642185151"
-CASHFREE_SECRET_KEY = "cfsk_ma_prod_1b755875b3e4253c4e2865ddd5f27524_fa5dfc25"
+CASHFREE_APP_ID = os.getenv("CASHFREE_APP_ID", "")
+CASHFREE_SECRET_KEY = os.getenv("CASHFREE_SECRET_KEY", "")
 
 # ==========================================
 # WHATSAPP DEFAULT CONFIG (GOPABANDHU PENSION YOJANA)
@@ -55,7 +60,11 @@ app.add_middleware(
 # 0. INDUSTRIAL GRADE SQLITE DATABASE (For 1 Crore+ Users)
 # Prevents Data Corruption, High Concurrency Support
 # ==========================================
-DB_FILE = "server_database.db"
+DB_FILE = os.getenv("PENSION_DB_PATH", "server_database.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_FILE)), exist_ok=True)
+# Never silently start an empty database when an explicit existing path is required.
+if os.getenv("PENSION_DB_PATH") and not os.path.isfile(DB_FILE):
+    raise RuntimeError("Restore existing SQLite database to PENSION_DB_PATH before startup")
 OLD_JSON_FILE = "server_database.json"
 
 db_lock = threading.Lock()
@@ -77,7 +86,7 @@ if os.path.exists(OLD_JSON_FILE):
                 for k, v in old_data.items():
                     cursor.execute("INSERT OR IGNORE INTO storage (key, value) VALUES (?, ?)", (str(k), str(v)))
                 conn.commit()
-        os.rename(OLD_JSON_FILE, "server_database_backup.json")
+        # Keep original JSON backup unchanged.
         print("Successfully migrated old JSON data to secure SQLite Database.")
     except Exception as e:
         print("Migration info/error:", e)
@@ -98,14 +107,27 @@ def delete_db_key(key):
         cursor.execute("DELETE FROM storage WHERE key = ?", (str(key),))
         conn.commit()
 
+def registration_open():
+    settings = read_db()
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    try:
+        start = settings.get("reg_start_date", "").strip()
+        end = settings.get("reg_close_date", "").strip()
+        return (not start or today >= date.fromisoformat(start)) and (not end or today <= date.fromisoformat(end))
+    except ValueError:
+        return False
+
 @app.get("/api/get_all_storage")
 async def get_all_storage():
-    return read_db()
+    return JSONResponse(read_db(), headers={"Cache-Control": "no-store"})
 
 @app.post("/api/sync_storage")
 async def sync_storage(req: Request):
     data = await req.json()
-    write_db_key(data["key"], data["value"])
+    key = str(data["key"])
+    if key.startswith("user_password_") and key not in read_db() and not registration_open():
+        raise HTTPException(403, "Registration closed")
+    write_db_key(key, data["value"])
     return {"status": "saved"}
 
 @app.post("/api/delete_storage")
@@ -159,9 +181,8 @@ async def get_income_data(cert_no: str):
 
 @app.get("/api/payu_hash")
 async def generate_payu_hash(txnid: str, amount: str, productinfo: str, firstname: str, email: str):
-    key = "OLBUPA" 
-    salt = "63LJwDVAEKqfR32B3ynr0TKayqyVjGg7" 
-    
+    key = os.getenv("PAYU_KEY", "")
+    salt = os.getenv("PAYU_SALT", "")
     hash_string = f"{key}|{txnid}|{amount}|{productinfo}|{firstname}|{email}|||||||||||{salt}"
     hash_val = hashlib.sha512(hash_string.encode('utf-8')).hexdigest().lower()
     
@@ -227,8 +248,8 @@ class NotificationRequest(BaseModel):
     status_label: str = ""
     phone: str = ""
 
-SENDER_EMAIL = "privatesocialsecuritypensionsc@gmail.com" 
-SENDER_PASSWORD = "gzafqvjphaftybhy"
+SENDER_EMAIL = os.getenv("SENDER_EMAIL", "")
+SENDER_PASSWORD = os.getenv("SENDER_PASSWORD", "")
 
 def _get_mail_config():
     db_data = read_db()
@@ -511,31 +532,37 @@ cloud_sync_script = """
             xhr.send(null);
             if (xhr.status === 200) {
                 var serverData = JSON.parse(xhr.responseText);
-                originalClear.call(localStorage);
+                for (var k of Object.keys(localStorage)) {
+                    if (k !== "active_app_no" && k !== "active_officer_session") originalRemoveItem.call(localStorage, k);
+                }
                 for (var key in serverData) {
-                    originalSetItem.call(localStorage, key, serverData[key]);
+                    if (key !== "active_app_no" && key !== "active_officer_session") originalSetItem.call(localStorage, key, serverData[key]);
                 }
             }
         } catch(e) { console.error("Sync Load Error", e); }
 
         Storage.prototype.setItem = function(key, value) {
-            originalSetItem.call(this, key, value);
+            if (this !== localStorage || ["active_app_no", "active_officer_session"].includes(String(key))) return originalSetItem.call(this, key, value);
             try {
                 var saveXhr = new XMLHttpRequest();
-                saveXhr.open('POST', '/api/sync_storage', true);
+                saveXhr.open('POST', '/api/sync_storage', false);
                 saveXhr.setRequestHeader('Content-Type', 'application/json');
                 saveXhr.send(JSON.stringify({key: String(key), value: String(value)}));
-            } catch(e) {}
+                if (saveXhr.status !== 200) throw new Error("Server save failed");
+                originalSetItem.call(this, key, value);
+            } catch(e) { alert("Server sync failed. Please retry."); throw e; }
         };
         
         Storage.prototype.removeItem = function(key) {
-            originalRemoveItem.call(this, key);
+            if (this !== localStorage || ["active_app_no", "active_officer_session"].includes(String(key))) return originalRemoveItem.call(this, key);
             try {
                 var delXhr = new XMLHttpRequest();
-                delXhr.open('POST', '/api/delete_storage', true);
+                delXhr.open('POST', '/api/delete_storage', false);
                 delXhr.setRequestHeader('Content-Type', 'application/json');
                 delXhr.send(JSON.stringify({key: String(key)}));
-            } catch(e) {}
+                if (delXhr.status !== 200) throw new Error("Server delete failed");
+                originalRemoveItem.call(this, key);
+            } catch(e) { alert("Server sync failed. Please retry."); throw e; }
         };
 
         function parseLocalYMD(ymdStr, endOfDay) {
@@ -551,8 +578,8 @@ cloud_sync_script = """
             var y = parseInt(parts[0], 10);
             var m = parseInt(parts[1], 10) - 1;
             var d = parseInt(parts[2], 10);
-            if(endOfDay) return new Date(y, m, d, 23, 59, 59, 999).getTime();
-            return new Date(y, m, d, 0, 0, 0, 0).getTime();
+            if(endOfDay) return Date.UTC(y, m, d, 23, 59, 59, 999) - 19800000;
+            return Date.UTC(y, m, d, 0, 0, 0, 0) - 19800000;
         }
     </script>
 """
@@ -701,7 +728,6 @@ html_design = f"""
                     <ul class="space-y-3 text-sm text-gray-700">
                         <li class="flex items-center"><i class="fa-solid fa-check text-green-500 mr-2"></i> ଆଧାର କାର୍ଡ (Aadhaar Card)</li>
                         <li class="flex items-center"><i class="fa-solid fa-check text-green-500 mr-2"></i> ବୟସ ପ୍ରମାଣପତ୍ର (Age Proof)</li>
-                        <li class="flex items-center"><i class="fa-solid fa-check text-green-500 mr-2"></i> ଆୟ ପ୍ରମାଣପତ୍ର (Income Certificate)</li>
                         <li class="flex items-center"><i class="fa-solid fa-check text-green-500 mr-2"></i> ବ୍ୟାଙ୍କ୍ ପାସବୁକ୍ (Bank Passbook)</li>
                         <li class="flex items-center"><i class="fa-solid fa-check text-green-500 mr-2"></i> ପାସପୋର୍ଟ ସାଇଜ୍ ଫଟୋ (Passport Size Photo)</li>
                     </ul>
@@ -1429,19 +1455,7 @@ user_dashboard_design = f"""
             let baseFee = parseFloat(localStorage.getItem('app_fee') || '100');
             let finalFee = baseFee;
 
-            if(casteBox) {{
-                if (category === 'SC' || category === 'ST') casteBox.classList.remove('hidden');
-                else casteBox.classList.add('hidden');
-            }}
-            if (incomeSection) {{
-                if ((category === 'SC' || category === 'ST') || (age >= 80 && age <= 100)) {{
-                    incomeSection.classList.add('hidden');
-                    finalFee = baseFee * 0.5;
-                }} else {{
-                    incomeSection.classList.remove('hidden');
-                    finalFee = baseFee;
-                }}
-            }}
+            if (category === 'SC' || category === 'ST' || (age >= 80 && age <= 100)) finalFee = baseFee * 0.5;
             document.querySelectorAll('.display_app_fee').forEach(el => el.innerText = finalFee.toFixed(2));
         }}
 
@@ -1515,10 +1529,6 @@ user_dashboard_design = f"""
             localStorage.setItem('u_age_proof_type_' + appNo, document.getElementById('age_proof_type').value);
             localStorage.setItem('u_age_proof_no_' + appNo, document.getElementById('age_proof_number').value);
             
-            localStorage.setItem('u_inc_cert_' + appNo, document.getElementById('income_cert_no').value);
-            localStorage.setItem('u_inc_issued_to_' + appNo, document.getElementById('inc_issued_to').value);
-            localStorage.setItem('u_inc_auth_' + appNo, document.getElementById('inc_authority').value);
-            localStorage.setItem('u_inc_amount_' + appNo, document.getElementById('inc_amount').value);
             localStorage.setItem('u_ifsc_' + appNo, document.getElementById('ifsc_code').value);
             localStorage.setItem('u_bank_' + appNo, document.getElementById('bank_name_display').value); 
             localStorage.setItem('u_acc_holder_' + appNo, document.getElementById('acc_holder_name').value);
@@ -1787,10 +1797,7 @@ user_dashboard_design = f"""
                                 <option value="General">General</option><option value="OBC">OBC</option><option value="SC">SC</option><option value="ST">ST</option><option value="Other">Other</option>
                             </select>
                         </div>
-                        <div id="caste_cert_box" class="hidden">
-                            <label class="block text-sm font-semibold text-purple-700">Upload Caste Certificate (SC/ST)</label>
-                            <input type="file" onchange="handleFileToBase64(this, 'caste')" id="caste_cert_file" class="w-full border-b border-purple-300 p-2 text-sm bg-purple-50" accept=".pdf, image/*">
-                        </div>
+
                     </div>
                     
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-6 border-t pt-4">
@@ -1849,26 +1856,6 @@ user_dashboard_design = f"""
                         </div>
                     </div>
 
-                    <div id="income_section_full" class="border border-blue-200 bg-blue-50 p-4 rounded-lg mt-6 shadow-sm">
-                        <h3 class="text-lg font-bold text-blue-800 mb-4 border-b border-blue-200 pb-2">Income Certificate Details</h3>
-                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                            <div><label class="block text-xs font-semibold text-gray-700">Issuing Year *</label><select id="income_year" class="w-full border p-2 rounded bg-white"><option>Select</option><option>2024-25</option><option>2025-26</option><option>2026-27</option></select></div>
-                            <div><label class="block text-xs font-semibold text-gray-700">Income Certificate No. *</label><input type="text" id="income_cert_no" placeholder="e.g: e-INC/2025/12345" class="w-full border p-2 rounded bg-white"></div>
-                            <div><label class="block text-xs font-semibold text-gray-700">Token No</label><input type="text" id="income_token_no" class="w-full border p-2 rounded bg-white"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">To Whom Issued</label><input type="text" id="inc_issued_to" placeholder="Enter Name" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Applicant Father</label><input type="text" id="inc_father" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Applicant Mother</label><input type="text" id="inc_mother" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Issuing District</label><input type="text" id="inc_district" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div class="sm:col-span-2"><label class="block text-xs font-semibold text-gray-500">Issuing Authority</label><input type="text" id="inc_authority" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Issue Date</label><input type="date" id="inc_date" class="w-full border rounded p-2 bg-white font-bold"></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Relationship</label><select id="inc_relation" class="w-full border rounded p-2 bg-white font-bold"><option>Select</option><option>Self</option><option>Daughter</option><option>Son</option><option>Wife</option></select></div>
-                            <div><label class="block text-xs font-semibold text-gray-500">Annual Income</label><input type="text" id="inc_amount" placeholder="e.g. Rs. 48,000/-" class="w-full border rounded p-2 bg-white font-bold text-red-600 text-lg"></div>
-                        </div>
-                        <div class="mt-4 border-t border-blue-200 pt-4">
-                            <label class="block text-sm font-semibold text-blue-700 mb-1"><i class="fa-solid fa-file-pdf"></i> Upload Income Certificate (PDF) *</label>
-                            <input type="file" onchange="handleFileToBase64(this, 'income')" class="w-full md:w-1/2 border p-1 rounded text-sm bg-white" accept=".pdf, image/*">
-                        </div>
-                    </div>
 
                     <div class="border border-blue-200 bg-white p-4 md:p-6 rounded-lg mt-6 shadow-sm">
                         <h3 class="text-lg font-bold text-gray-800 mb-4 border-b pb-2">Bank Information</h3>
@@ -2783,12 +2770,6 @@ admin_design = f"""
             if(!hasPhoto) issues.push("Profile Photo missing");
             if(!hasAadhaarDoc) issues.push("Aadhaar Document PDF missing");
             if(!hasPassbookDoc) issues.push("Bank Passbook PDF missing");
-            if(cat !== 'SC' && cat !== 'ST') {{
-                if(!hasIncomeDoc) issues.push("Income Certificate PDF missing");
-                if(incName && name.toLowerCase() !== incName.toLowerCase()) issues.push("Name mismatch with Income Certificate");
-                let numAmt = parseInt(incAmt.replace(/[^0-9]/g, '')) || 0;
-                if(numAmt > 50000) issues.push("Annual Income (" + incAmt + ") exceeds Rs. 50,000 limit");
-            }}
 
             document.getElementById('modal_sys_name').innerText = name;
             document.getElementById('modal_sys_inc_name').innerText = incName || 'N/A';
@@ -3341,7 +3322,9 @@ async def status_check_page_post(request: Request):
 
 @app.get("/user/register", response_class=HTMLResponse)
 async def user_register_page():
-    return user_register_design
+    if not registration_open():
+        return HTMLResponse("<h1>Registration Closed</h1><a href='/'>Back to Home</a>", status_code=403, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(user_register_design, headers={"Cache-Control": "no-store"})
 
 @app.get("/user/login", response_class=HTMLResponse)
 async def user_login_page():
